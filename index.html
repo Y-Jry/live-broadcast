@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>區網實時轉播</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0b0b0f;color:#eee;font:16px system-ui,sans-serif;padding:14px;max-width:640px;margin:auto}
+h1{font-size:20px;margin:4px 0 12px}
+.tabs{display:flex;gap:8px;margin-bottom:12px}
+button,select{font:inherit;padding:10px 14px;border-radius:10px;border:0;background:#2d6cdf;color:#fff}
+button.gray{background:#333}button.red{background:#d33}button:disabled{opacity:.4}
+select{background:#262633}
+.card{background:#15151c;border-radius:12px;padding:12px;margin:10px 0}
+textarea{width:100%;height:70px;background:#0b0b0f;color:#9fd;border:1px solid #333;border-radius:8px;padding:8px;font:12px monospace}
+video{width:100%;background:#000;border-radius:12px;max-height:60vh}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
+small{opacity:.7}
+.hide{display:none}
+label{display:flex;gap:6px;align-items:center}
+</style>
+</head>
+<body>
+<h1>📡 區網實時轉播</h1>
+<div class="tabs">
+  <button id="tCast">我要轉播</button>
+  <button id="tView" class="gray">我要觀看</button>
+</div>
+
+<!-- ============ 轉播端 ============ -->
+<div id="castUI">
+  <video id="pv" autoplay muted playsinline></video>
+  <div class="row">
+    <select id="src">
+      <option value="environment">後鏡頭</option>
+      <option value="user">前鏡頭</option>
+      <option value="screen">螢幕畫面</option>
+    </select>
+    <label><input type="checkbox" id="aud" checked>聲音</label>
+    <button id="go">開啟畫面</button>
+    <button id="stop" class="red hide">停止</button>
+  </div>
+  <div id="castSt"><small>先開啟畫面，再新增觀眾（最多 5 位）</small></div>
+  <div class="row"><button id="add" disabled>＋ 新增觀眾</button><span id="cnt"></span></div>
+  <div id="slots"></div>
+</div>
+
+<!-- ============ 觀看端 ============ -->
+<div id="viewUI" class="hide">
+  <video id="rv" autoplay muted playsinline controls></video>
+  <div class="row"><button id="un" class="gray">🔊 開啟聲音</button><span id="viewSt"><small>貼上轉播者給你的邀請碼</small></span></div>
+  <div class="card">
+    <b>1. 貼上邀請碼</b>
+    <textarea id="offerIn" placeholder="邀請碼"></textarea>
+    <div class="row"><button id="mk">產生回覆碼</button></div>
+    <div id="ansBox" class="hide">
+      <b>2. 把回覆碼傳回給轉播者</b>
+      <textarea id="ansOut" readonly></textarea>
+      <div class="row"><button id="cp">複製回覆碼</button></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+const MAX=5;
+
+/* ---------- 共用：編碼 / 等待 ICE ---------- */
+async function enc(o){
+  const s=JSON.stringify(o);
+  if(!window.CompressionStream)return 'P'+btoa(unescape(encodeURIComponent(s)));
+  const cs=new Blob([s]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+  const b=new Uint8Array(await new Response(cs).arrayBuffer());
+  let bin='';b.forEach(x=>bin+=String.fromCharCode(x));
+  return 'Z'+btoa(bin);
+}
+async function dec(t){
+  t=t.replace(/\s+/g,'');
+  const k=t[0],raw=atob(t.slice(1));
+  if(k==='P')return JSON.parse(decodeURIComponent(escape(raw)));
+  const b=Uint8Array.from(raw,c=>c.charCodeAt(0));
+  const ds=new Blob([b]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+  return JSON.parse(await new Response(ds).text());
+}
+function gathered(pc){
+  return new Promise(r=>{
+    if(pc.iceGatheringState==='complete')return r();
+    const f=()=>{if(pc.iceGatheringState==='complete'){pc.removeEventListener('icegatheringstatechange',f);r();}};
+    pc.addEventListener('icegatheringstatechange',f);
+    setTimeout(r,4000);
+  });
+}
+const newPC=()=>new RTCPeerConnection({iceServers:[]}); // 不用外網，純區網
+
+/* ---------- 分頁 ---------- */
+$('tCast').onclick=()=>{$('castUI').classList.remove('hide');$('viewUI').classList.add('hide');$('tCast').classList.remove('gray');$('tView').classList.add('gray');};
+$('tView').onclick=()=>{$('viewUI').classList.remove('hide');$('castUI').classList.add('hide');$('tView').classList.remove('gray');$('tCast').classList.add('gray');};
+
+/* ---------- 轉播端 ---------- */
+let stream=null,slots=[];
+function updCnt(){
+  const live=slots.filter(s=>s.pc.connectionState==='connected').length;
+  $('cnt').textContent=slots.length?`已連線 ${live} / 欄位 ${slots.length}（上限 ${MAX}）`:'';
+  $('add').disabled=!stream||slots.length>=MAX;
+}
+$('go').onclick=async()=>{
+  const m=$('src').value,audio=$('aud').checked;
+  try{
+    stream=m==='screen'
+      ?await navigator.mediaDevices.getDisplayMedia({video:true,audio})
+      :await navigator.mediaDevices.getUserMedia({video:{facingMode:m,width:{ideal:1280},height:{ideal:720},frameRate:{ideal:30}},audio});
+  }catch(e){$('castSt').textContent='無法取得畫面：'+e.message;return;}
+  $('pv').srcObject=stream;
+  stream.getVideoTracks()[0].onended=stopAll;
+  $('go').classList.add('hide');$('stop').classList.remove('hide');
+  $('castSt').innerHTML='<small>畫面已開啟，按「新增觀眾」產生邀請碼</small>';
+  updCnt();
+};
+$('stop').onclick=stopAll;
+function stopAll(){
+  slots.forEach(s=>{s.pc.close();s.el.remove();});slots=[];
+  if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;
+  $('pv').srcObject=null;$('stop').classList.add('hide');$('go').classList.remove('hide');
+  $('castSt').innerHTML='<small>已停止</small>';updCnt();
+}
+$('add').onclick=async()=>{
+  if(!stream||slots.length>=MAX)return;
+  const pc=newPC();
+  stream.getTracks().forEach(t=>pc.addTrack(t,stream));
+  pc.getSenders().forEach(async s=>{
+    if(s.track&&s.track.kind==='video'){
+      try{const p=s.getParameters();p.encodings=p.encodings&&p.encodings.length?p.encodings:[{}];
+      p.encodings[0].maxBitrate=2500000;await s.setParameters(p);}catch(e){}
+    }
+  });
+  const el=document.createElement('div');el.className='card';
+  const slot={pc,el};slots.push(slot);
+  el.innerHTML='<b>觀眾 '+slots.length+'</b> <span class="st"><small>產生邀請碼中…</small></span>';
+  $('slots').appendChild(el);updCnt();
+  pc.onconnectionstatechange=()=>{
+    const st=pc.connectionState,t=el.querySelector('.st');
+    t.innerHTML=st==='connected'?'🟢 已連線':st==='connecting'?'連線中…':st==='failed'?'🔴 失敗，請移除重試':st==='disconnected'?'⚠️ 已斷線':t.innerHTML;
+    updCnt();
+  };
+  await pc.setLocalDescription(await pc.createOffer());
+  await gathered(pc);
+  const code=await enc(pc.localDescription);
+  el.insertAdjacentHTML('beforeend',`
+    <div><small>① 把邀請碼傳給觀眾</small>
+    <textarea readonly class="o">${code}</textarea>
+    <div class="row"><button class="cpo">複製邀請碼</button></div>
+    <small>② 貼上觀眾的回覆碼</small>
+    <textarea class="a" placeholder="回覆碼"></textarea>
+    <div class="row"><button class="ok">連線</button><button class="red rm">移除</button></div></div>`);
+  el.querySelector('.cpo').onclick=()=>copy(code,el.querySelector('.cpo'));
+  el.querySelector('.ok').onclick=async()=>{
+    try{await pc.setRemoteDescription(await dec(el.querySelector('.a').value));}
+    catch(e){el.querySelector('.st').textContent='回覆碼無效';}
+  };
+  el.querySelector('.rm').onclick=()=>{pc.close();el.remove();slots=slots.filter(s=>s!==slot);updCnt();};
+};
+
+/* ---------- 觀看端 ---------- */
+let vpc=null;
+$('un').onclick=()=>{$('rv').muted=!$('rv').muted;$('un').textContent=$('rv').muted?'🔊 開啟聲音':'🔇 靜音';};
+$('mk').onclick=async()=>{
+  try{
+    const offer=await dec($('offerIn').value);
+    if(vpc)vpc.close();
+    vpc=newPC();
+    vpc.ontrack=e=>{$('rv').srcObject=e.streams[0];$('rv').play().catch(()=>{});};
+    vpc.onconnectionstatechange=()=>{
+      const s=vpc.connectionState;
+      $('viewSt').innerHTML=s==='connected'?'🔴 直播中':s==='connecting'?'<small>連線中…</small>':s==='failed'?'連線失敗':s==='disconnected'?'已斷線':$('viewSt').innerHTML;
+    };
+    await vpc.setRemoteDescription(offer);
+    await vpc.setLocalDescription(await vpc.createAnswer());
+    await gathered(vpc);
+    $('ansOut').value=await enc(vpc.localDescription);
+    $('ansBox').classList.remove('hide');
+    $('viewSt').innerHTML='<small>把回覆碼傳給轉播者，等待連線</small>';
+  }catch(e){$('viewSt').textContent='邀請碼無效：'+e.message;}
+};
+$('cp').onclick=()=>copy($('ansOut').value,$('cp'));
+
+async function copy(t,btn){
+  try{await navigator.clipboard.writeText(t);}catch(e){
+    const x=document.createElement('textarea');x.value=t;document.body.appendChild(x);x.select();document.execCommand('copy');x.remove();
+  }
+  const o=btn.textContent;btn.textContent='✅ 已複製';setTimeout(()=>btn.textContent=o,1200);
+}
+</script>
+</body>
+</html>
